@@ -181,6 +181,55 @@ fn when_header_repeats_a_name_should_err_naming_it() {
     assert_eq!(name, "x");
 }
 
+#[test]
+fn when_reading_fails_should_describe_the_failure_by_line_and_cause() {
+    // setup
+    let cases = [
+        ("", "the table has no rows of numbers"),
+        ("x\ny\n1", "line 2: a second line of names; a table has at most one header row"),
+        ("1.0,2.0\n3.0", "line 2: 1 cells where the table has 2"),
+        ("x;y\n1;2\n3;oops", "line 3, column 2: \"oops\" is not a number"),
+        ("x;x\n1;2", "the header names \"x\" twice"),
+    ];
+
+    for (text, expected) in cases {
+        // act
+        let message = read(text, None).expect_err(text).to_string();
+
+        // assert
+        assert_eq!(message, expected, "reading {text:?}");
+    }
+}
+
+#[test]
+fn when_the_bytes_are_not_utf8_should_err_io_saying_so() {
+    // setup
+    let bytes: &[u8] = b"x;y\n1;\xff";
+
+    // act
+    let result = read_table(bytes, None);
+
+    // assert
+    let Err(error @ TableError::Io(_)) = result else {
+        panic!("expected Io, got {result:?}");
+    };
+    assert_eq!(error.to_string(), "reading the table: stream did not contain valid UTF-8");
+}
+
+/// Built by hand: `csv` reading already-decoded text, flexibly, from memory has no failure left to
+/// report, so no input reaches this variant through `read_table`.
+#[test]
+fn when_malformed_is_displayed_should_name_its_line_and_message() {
+    // setup
+    let error = TableError::Malformed { line: 4, message: "an unclosed quote".to_string() };
+
+    // act
+    let message = error.to_string();
+
+    // assert
+    assert_eq!(message, "line 4: an unclosed quote");
+}
+
 // ── Locale: decimal commas ───────────────────────────────────────────────────────────────────
 
 #[test]

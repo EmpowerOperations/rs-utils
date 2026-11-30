@@ -365,6 +365,36 @@ mod tests {
     }
 
     #[test]
+    fn when_formatting_magnitudes_below_one_should_keep_a_handful_of_significant_figures() {
+        // act
+        let formatted = [0.5, -0.00345678, 1.5e-5, 1.0e-10, 4.0e-12].map(format_float);
+
+        // assert
+        assert_eq!(formatted, ["0.50000000", "-0.00345678", "1.50000e-5", "1.000e-10", "4.000e-12"]);
+    }
+
+    #[test]
+    fn when_printing_a_table_with_a_header_should_write_the_names_padded_before_the_rows() {
+        // setup
+        let mut printed = Vec::new();
+
+        // act
+        print_table(&mut printed, COLS, &[row("0.1.0", "aaa")], true).unwrap();
+
+        // assert
+        assert_eq!(String::from_utf8(printed).unwrap(), "version ;value   ;\n0.1.0   ;aaa     ;\n");
+    }
+
+    #[test]
+    fn when_parsing_a_line_with_fewer_cells_than_columns_should_leave_the_rest_absent() {
+        // act
+        let parsed = parse_row("0.1.0", COLS);
+
+        // assert
+        assert_eq!(parsed, RowMap::from([("version", "0.1.0".to_string())]));
+    }
+
+    #[test]
     fn upsert_replaces_only_the_last_row_with_a_matching_key() {
         let existing = vec![
             "sep=;".to_string(),
