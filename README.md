@@ -15,11 +15,11 @@ themselves.
 |---|---|
 | `report` | Semicolon-CSV tables: fixed-width, Excel-friendly, upsert or append. |
 | `table` | Delimited tables of numbers, read and written: exact round trips, decimal commas read where the comma doesn't separate cells. |
-| `ffi` | `HandleStore`, `AbiThreadMarshaller<T>`, `PointerRegistry` — state behind a C boundary. |
+| `ffi` | `HandleStore`, `AbiThreadMarshaller<T>`, `TokenRegistry` — state behind a C boundary. |
 
 ```toml
 [dependencies]
-empowerops-rs-utils = "0.1"
+empowerops-rs-utils = "0.2"
 
 # workspace root, to build against a local submodule checkout instead
 [patch.crates-io]
