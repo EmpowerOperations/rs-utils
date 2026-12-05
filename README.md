@@ -1,84 +1,33 @@
 # empowerops-rs-utils
 
-Shared utilities for EmpowerOps Rust projects. Not a framework, not a platform — a small set of
-things that were already written twice and are cheaper to maintain once.
-
-Consumed by **artemis** and **hd-surrogates**, with two further projects that need Rust FFI to
-follow.
-
-## What's in it
-
-Three modules, always all compiled: the crate is too small for cargo features to pay for
-themselves.
-
-| module | what |
-|---|---|
-| `report` | Semicolon-CSV tables: fixed-width, Excel-friendly, upsert or append. |
-| `table` | Delimited tables of numbers, read and written: exact round trips, decimal commas read where the comma doesn't separate cells. |
-| `ffi` | `HandleStore`, `AbiThreadMarshaller<T>`, `TokenRegistry` — state behind a C boundary. |
+A common set of tools for building APIs and ABIs on EmpowerOps' Rust libraries: reporting
+tables, delimited numeric tables, and machinery for exposing Rust state through a C ABI.
 
 ```toml
 [dependencies]
 empowerops-rs-utils = "0.2"
-
-# workspace root, to build against a local submodule checkout instead
-[patch.crates-io]
-empowerops-rs-utils = { path = "utils" }
 ```
 
-### Biggest by volume: the reporting
+Requires Rust 1.89 or later. The only dependency is `csv`.
 
-Most of the code here today is benchmark-reporting machinery — the semicolon-CSV format, the
-magnitude-bucketed float formatter, the upsert-or-append reconciliation. It arrived first because
-it was the most obviously duplicated: `format_float` had independently grown **byte-identical** in
-surro and artemis, which is about as clear a signal as de-duplication ever gives you.
+## Contents
 
-### Read anywhere: the `table` module
+| module | what |
+|---|---|
+| [`report`](#report) | Semicolon-CSV tables: fixed-width, Excel-friendly, upsert or append. |
+| [`table`](#table) | Delimited tables of numbers, read in any locale and written so they read back exactly. |
+| [`ffi`](#ffi) | Handles, thread affinity and opaque tokens for state behind a C boundary. |
+| [`name_of!`](#name_of) | The final identifier of a path, checked by the compiler. |
 
-`report` writes ledgers for people. `table` is for data that moves between programs and
-spreadsheets: a header of names, then rows of numbers, comma, semicolon, tab or whitespace
-separated. Reading guesses the delimiter and an optional header, and accepts a decimal comma
-where the comma isn't the separator, so a sheet exported in a `1,5` locale reads as numbers
-rather than splitting each value in two. Writing always uses a decimal point and the shortest
-text that parses back to the same `f64`, so a table read back is bit for bit what was written.
-The splitting and quoting are the `csv` crate's, the crate's one dependency.
+The crate resolves nothing on the caller's behalf: no derived paths, no conventions about where
+output belongs. Functions that touch the filesystem take the `&Path` to act on; everything else
+reads from an `impl Read` or writes to an `impl Write`.
 
-### Probably most valuable: the `ffi` module
+## `report`
 
-The reporting saves typing. The `ffi` module saves a class of bug that is genuinely hard to find.
-
-Two separate jobs, composed by the consumer:
-
-* **`HandleStore`** turns integer handles a C caller holds into owned Rust values. `Handle<T>` is
-  a tagged `u64` that stays `Copy`/`Send` even when `T` is neither. Pure data, no threading.
-  `SendHandleStore` is the same for `Send` values only, and so is `Send` itself.
-* **`AbiThreadMarshaller<T>`** keeps a `T` on one thread, where Rust's `Send`/`Sync` checking
-  cannot help: the boundary reconstructs a context pointer independently on every call, so nothing
-  stops a C caller handing it to a different thread. `ThreadStrategy::Direct` catches that at
-  runtime via a thread fingerprint; `ThreadStrategy::Marshalled` sidesteps it by pinning `T` to one
-  worker of a process-wide pool, which builds it, runs every call on it and drops it. `T` is built
-  by an init closure *on* its owning thread, so it need not be `Send`.
-
-  The pool has one worker per CPU, or `EMPOWEROPS_RS_UTILS_THREAD_POOL_SIZE` of them; a worker
-  starts with its first context and exits with its last, so threads stay bounded however many
-  contexts are alive. Contexts sharing a worker take turns, so a marshalled closure must never wait
-  on another marshalled call, which may be queued behind it: doing so from inside one panics.
-
-* **`SharedSequential<T: Send>`** is the simpler answer when the state is `Send`: a mutex, so any
-  thread may call it, one call at a time, and drop it. The `Send` bound is checked where the state
-  is wrapped, so the compiler, not a runtime check, keeps `!Send` values out.
-
-A consumer's per-context state is typically `struct State { handles: HandleStore, ... }` with
-anything else it needs (a licensor, say) alongside, owned by an `AbiThreadMarshaller<State>`; or,
-when all of it is `Send`, `struct State { handles: SendHandleStore, ... }` in a
-`SharedSequential<State>`.
-
-Four projects will each need this, and each would otherwise write a subtly different version.
-
-## Using the report module
-
-Every function takes the file it should act on. **The crate resolves nothing** — no environment
-variables, no derived paths. Where output belongs is the consuming project's business.
+Semicolon-separated CSV with a `sep=;` line and a UTF-8 BOM, so Excel opens it without an import
+dialog, and fixed-width padded columns, so it reads in a terminal. One row per record, so it stays
+greppable and diffable.
 
 ```rust
 use empowerops_rs_utils::report::{self, NameWidthPair, RowMap, format_float};
@@ -94,42 +43,94 @@ let row: RowMap = [
 // Show the previous row beside this one before writing it.
 report::print_comparison(&mut io::stderr(), &path, COLUMNS, &row)?;
 
-// Curated: one row per version. Re-running a version replaces it.
+// Curated: one block of rows per key. Re-running a key replaces its block.
 report::upsert_rows(&path, COLUMNS, "version", env!("CARGO_PKG_VERSION"), &[row.clone()])?;
 
 // Audit: complete history, including superseded runs.
 report::append_row(&audit_path, COLUMNS, &row)?;
 ```
 
-Rows are keyed by column **name**, so a missing value yields an empty cell instead of shifting
-every column after it — the failure mode of parallel header/value arrays.
+- Rows are keyed by column **name**, so a missing value yields an empty cell rather than shifting
+  every column after it.
+- `upsert_rows` replaces the trailing **block** of rows sharing the key, not just the last row.
+- `remove_rows`, `read_last_row` and `print_table` round out the file operations; the
+  reconciliation behind them (`upsert_lines`, `remove_lines`) is exposed as pure functions over
+  `&[String]`.
+- `format_float` formats a value with precision bucketed by magnitude.
 
-`upsert_rows` replaces the trailing **block** of rows sharing the key, not just the last row. A
-summary file holds one row per version; a per-run sidecar holds ten. Both need replacing whole.
+## `table`
 
-## ⚠ If more than one dependency path reaches this crate
+A header row of names, then rows of numbers, separated by commas, semicolons, tabs or whitespace.
 
-Cargo unifies a dependency only when every path to it names the **same source and a
-semver-compatible version**. Once surro also depends on this crate, artemis reaches it twice —
-directly, and through surro — and compiles **two separate copies** if those two paths disagree:
-`0.1` against `0.2`, crates.io against git, or a `path` from two different directories.
+```rust
+use empowerops_rs_utils::table::{self, Delimiter};
 
-That is not cosmetic:
+let table = table::read_table(File::open(&path)?, Delimiter::from_extension(&path))?;
+let x = table.column("x").expect("no column named x");
 
-* `CSV_WRITE_LOCK` is a crate-level `static`. Two copies, two mutexes, no mutual exclusion.
-* Worse: `Handle<T>` crosses the C boundary as a raw `u64`. Inside Rust the type
-  system keeps two copies' keys apart; **across FFI the type is erased**, so a key minted by one
-  copy and consumed by the other compiles cleanly and misbehaves at runtime — precisely where the
-  type safety was supposed to be doing the work.
+table::write_table(File::create(&out)?, Delimiter::Comma, &["x", "y"], &rows)?;
+```
 
-So every consumer depends on this crate **from crates.io**, never by `path` or git URL, and keeps
-to one semver-compatible version across the tree. A workspace that wants a local checkout patches
-crates.io at its root (above), which reaches transitive dependents too. Check with
-`cargo tree -i empowerops-rs-utils`: exactly one entry.
+- **Reading** guesses the delimiter (`Delimiter::sniff`) when none is given, and detects an
+  optional header. A semicolon- or tab-separated cell may use a decimal comma, so a sheet exported
+  in a `1,5` locale reads as numbers.
+- **Writing** always uses a decimal point and the shortest text that parses back to the same
+  `f64`, so a table read back is bit for bit what was written.
+
+## `ffi`
+
+Building blocks for per-context state behind a C ABI. Each solves one problem; a library composes
+them.
+
+- **`HandleStore`** maps integer handles a C caller holds to owned Rust values. `Handle<T>` is a
+  tagged `u64` that stays `Copy` and `Send` whatever `T` is. `SendHandleStore` is the same for
+  `Send` values only, and is itself `Send`.
+- **`AbiThreadMarshaller<T>`** keeps a `T` on one thread, however the C caller threads its calls.
+  `ThreadStrategy::Direct` checks on every call that it comes from the creating thread;
+  `ThreadStrategy::Marshalled` pins `T` to a worker of a process-wide pool, which builds it, runs
+  every call on it and drops it. `T` is built on its owning thread, so it need not be `Send`.
+- **`SharedSequential<T: Send>`** is a mutex for state that is `Send`: any thread may call it, one
+  call at a time. The compiler checks the `Send` bound where the state is wrapped.
+- **`TokenRegistry<Token, T>`** owns `Arc<T>`s handed across the ABI as opaque `*mut Token`s,
+  so a token the caller passes back resolves to a live value, or to `None`, without its pointer
+  ever being dereferenced.
+
+A typical context holds a `HandleStore` in a struct owned by an `AbiThreadMarshaller`, or, when
+everything in it is `Send`, a `SendHandleStore` owned by a `SharedSequential`:
+
+```rust
+use empowerops_rs_utils::ffi::{AbiThreadMarshaller, Handle, HandleStore, ThreadStrategy};
+
+struct State { handles: HandleStore }
+
+let context = AbiThreadMarshaller::new(ThreadStrategy::Marshalled, || State {
+    handles: HandleStore::new(),
+});
+
+// Hand the C caller a raw u64...
+let raw = context.marshal_execution(|state| state.handles.insert(Model::new()).into_raw())?;
+
+// ...and turn it back into the value when the caller passes it in again.
+let name = context.marshal_execution(move |state| {
+    state.handles.get(Handle::<Model>::from_raw(raw)).map(|model| model.name.clone())
+})?;
+```
+
+The marshalled pool has one worker per CPU, or as many as the
+`EMPOWEROPS_RS_UTILS_THREAD_POOL_SIZE` environment variable says; it is the only environment
+variable the crate reads. Contexts sharing a worker take turns, so a marshalled closure must not
+wait on another marshalled call: doing so from inside one panics.
+
+## `name_of!`
+
+```rust
+let name: &'static str = empowerops_rs_utils::name_of!(crate::bench::solve_dense);
+assert_eq!(name, "solve_dense");
+```
+
+The path must resolve, so renaming the function can't leave a stale string behind.
 
 ## Building
-
-Standalone workspace, so it builds on its own as a submodule:
 
 ```bash
 cargo test
