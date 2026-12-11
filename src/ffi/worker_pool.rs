@@ -5,7 +5,9 @@
 //! and runs their jobs one at a time in the order they arrive. So a context's state is still only
 //! ever touched by one thread, as when each context had a thread of its own, while the number of
 //! threads stays bounded however many contexts are alive. A worker exits once its last context is
-//! gone, so no thread outlives the contexts it served.
+//! gone, and the drop of that context waits for its thread to finish, so no thread outlives the
+//! contexts it served. That wait is what lets a host unload the library as soon as it has destroyed
+//! its last context: a worker still exiting would otherwise be running code about to be unmapped.
 //!
 //! The price of sharing a worker is that one context's long job delays the others pinned beside
 //! it, and a job must never wait on other marshalled work: that work may be queued behind it on
@@ -48,43 +50,60 @@ pub(crate) type States = HashMap<u64, Box<dyn Any>>;
 /// Work for a worker: runs on its thread, against its states.
 pub(crate) type Job = Box<dyn FnOnce(&mut States) + Send>;
 
-/// The sending end of one worker. Each context pinned to the worker holds an `Arc` of it; when the
-/// last is dropped the channel closes and the worker exits once it has run what was queued.
+/// One worker: the sending end of its queue, and its thread. Each context pinned to the worker holds
+/// an `Arc` of it; dropping the last closes the queue and waits for the thread to finish.
 pub(crate) struct Worker {
-    sender: mpsc::Sender<Job>,
+    /// `Some` until `drop`, which closes it to end the worker's loop.
+    sender: Option<mpsc::Sender<Job>>,
+    /// `Some` until `drop`, which joins it.
+    thread: Option<thread::JoinHandle<()>>,
 }
 
 impl Worker {
     pub(crate) fn send(&self, job: Job) {
         self.sender
+            .as_ref()
+            .expect("a worker's sender is taken only by its drop")
             .send(job)
             .expect("AbiThreadMarshaller: a pool worker exited while a context was still pinned to it");
     }
 }
 
-struct Slot {
-    /// Weak, so the pool never keeps a worker alive: its contexts do.
-    worker: Weak<Worker>,
-    /// The worker's thread, kept only so tests can watch it exit; otherwise it is detached.
-    #[cfg(test)]
-    thread: Option<thread::JoinHandle<()>>,
+impl Drop for Worker {
+    /// Closes the queue, so the worker exits once it has run what was queued, then waits for its
+    /// thread to finish -- thread-local destructors and all -- so nothing of it is still running
+    /// when the last context's drop returns.
+    ///
+    /// The exception is a drop *on* a pool worker, which leaves the thread to exit on its own: that
+    /// worker may be the very one being dropped, and could never see itself finish. Like the queued
+    /// removal in `AbiThreadMarshaller`'s drop, a context dropped from inside another context's state
+    /// is finished with asynchronously.
+    fn drop(&mut self) {
+        drop(self.sender.take().expect("a worker is dropped only once"));
+        let thread = self.thread.take().expect("a worker is dropped only once");
+        if on_pool_worker() {
+            return;
+        }
+        // The join returns only after the thread's DLL_THREAD_DETACH notifications, which Windows
+        // runs under the loader lock, so this drop needs a caller that does not hold that lock: a
+        // host's destroy call, not DllMain.
+        //
+        // `run` contains every panic a job can raise, so an `Err` here is a panic that escaped it,
+        // which the panic hook has already reported on the worker's thread. Re-raising it from a
+        // destructor could abort the process, which would be worse.
+        let _ = thread.join();
+    }
 }
 
 pub(crate) struct Pool {
-    slots: Mutex<Vec<Slot>>,
+    /// Weak, so the pool never keeps a worker alive: its contexts do.
+    slots: Mutex<Vec<Weak<Worker>>>,
 }
 
 impl Pool {
     pub(crate) fn new(size: usize) -> Self {
         assert!(size > 0, "a worker pool needs at least one slot");
-        let slots = (0..size)
-            .map(|_| Slot {
-                worker: Weak::new(),
-                #[cfg(test)]
-                thread: None,
-            })
-            .collect();
-        Self { slots: Mutex::new(slots) }
+        Self { slots: Mutex::new((0..size).map(|_| Weak::new()).collect()) }
     }
 
     /// The process-wide pool, sized by [`POOL_SIZE_VARIABLE`] when first used.
@@ -101,10 +120,12 @@ impl Pool {
     pub(crate) fn assign(&self) -> Arc<Worker> {
         let mut slots = self.slots.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         // Every live worker's count includes the upgrade made here, so they compare fairly, and an
-        // empty slot counts zero.
+        // empty slot counts zero. An upgrade that outlives every context it counted drops the last
+        // `Arc` here, joining that worker under this lock; its exit never takes the lock, so that only
+        // delays the caller.
         let (index, live) = slots
             .iter()
-            .map(|slot| slot.worker.upgrade())
+            .map(Weak::upgrade)
             .enumerate()
             .min_by_key(|(_, worker)| worker.as_ref().map_or(0, Arc::strong_count))
             .expect("a pool has at least one slot");
@@ -112,26 +133,13 @@ impl Pool {
             return worker;
         }
         let (sender, receiver) = mpsc::channel::<Job>();
-        let worker = Arc::new(Worker { sender });
         let thread = thread::Builder::new()
             .name(format!("rs-utils-marshal-{index}"))
             .spawn(move || run(receiver))
             .expect("AbiThreadMarshaller: could not start a pool worker thread");
-        slots[index] = Slot {
-            worker: Arc::downgrade(&worker),
-            #[cfg(test)]
-            thread: Some(thread),
-        };
-        #[cfg(not(test))]
-        drop(thread);
+        let worker = Arc::new(Worker { sender: Some(sender), thread: Some(thread) });
+        slots[index] = Arc::downgrade(&worker);
         worker
-    }
-
-    /// The thread of slot `index`'s most recent worker, for a test to watch it exit.
-    #[cfg(test)]
-    pub(crate) fn take_thread(&self, index: usize) -> Option<thread::JoinHandle<()>> {
-        let mut slots = self.slots.lock().unwrap();
-        slots[index].thread.take()
     }
 }
 

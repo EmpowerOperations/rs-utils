@@ -303,12 +303,16 @@ impl<T: 'static> AbiThreadMarshaller<T> {
 
 impl<T> Drop for AbiThreadMarshaller<T> {
     /// For `Marshalled`, removes the state from its worker and drops it there, waiting until that is
-    /// done, so destruction is finished when this returns. A panic in the state's destructor is
-    /// contained on the worker, which carries on serving its other contexts.
+    /// done, so destruction is finished when this returns. If this was the worker's last context, it
+    /// also waits for the worker's thread to finish exiting (see `Worker`'s drop), so the library can
+    /// be unloaded once this returns. A panic in the state's destructor is contained on the worker,
+    /// which carries on serving its other contexts.
     ///
     /// The one exception is a drop *on* a pool worker -- a state that owns another marshaller, say.
     /// Waiting there could be waiting on the very worker doing the dropping, so the removal is queued
-    /// behind the current job instead, and runs as soon as it finishes.
+    /// behind the current job instead, and runs as soon as it finishes. Nor is the worker's thread
+    /// joined if this was its last context, so such a drop makes no promise that the library can be
+    /// unloaded afterwards.
     fn drop(&mut self) {
         let Backend::Marshalled { worker, id, .. } = &self.backend else { return };
         let id = *id;
@@ -329,6 +333,7 @@ mod tests {
     use std::cell::RefCell;
     use std::rc::Rc;
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     use super::*;
 
@@ -505,22 +510,38 @@ mod tests {
         assert_eq!(outer.marshal_execution(|n| *n).unwrap(), 2, "the worker survives the refusal");
     }
 
+    /// Sets its flag when the worker thread it lives on runs its thread-local destructors -- the last
+    /// thing a thread does before it is gone -- slowly, to hold that exit open.
+    struct SlowThreadExit(Arc<AtomicBool>);
+
+    impl Drop for SlowThreadExit {
+        fn drop(&mut self) {
+            thread::sleep(std::time::Duration::from_millis(200));
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    thread_local! {
+        static SLOW_THREAD_EXIT: RefCell<Option<SlowThreadExit>> = const { RefCell::new(None) };
+    }
+
+    /// A host may unload the library as soon as its last context is destroyed, so the drop of that
+    /// context returns only once its worker's thread has finished exiting.
     #[test]
-    fn when_a_workers_last_context_is_dropped_should_exit_the_worker() {
+    fn when_a_workers_last_context_is_dropped_should_finish_the_workers_thread_before_returning() {
         // setup
         let pool = Pool::new(1);
-        let context = AbiThreadMarshaller::marshalled_in(&pool, || 0u32);
-        let worker = pool.take_thread(0).expect("the context started slot 0's worker");
+        let exited = Arc::new(AtomicBool::new(false));
+        let context = AbiThreadMarshaller::marshalled_in(&pool, {
+            let exited = Arc::clone(&exited);
+            move || SLOW_THREAD_EXIT.with(|slot| *slot.borrow_mut() = Some(SlowThreadExit(exited)))
+        });
 
         // act
         drop(context);
 
         // assert
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        while !worker.is_finished() && std::time::Instant::now() < deadline {
-            thread::sleep(std::time::Duration::from_millis(5));
-        }
-        assert!(worker.is_finished(), "a worker with no contexts left must exit");
+        assert!(exited.load(Ordering::SeqCst), "the worker's thread must have finished exiting when drop returns");
     }
 
     #[test]
